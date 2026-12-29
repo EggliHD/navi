@@ -7,7 +7,10 @@ Eigene Navigations-App fürs Handy (läuft im Browser, lässt sich zum Home-Bild
 - Tempolimit-Anzeige mit Warnung, Verkehrsmeldungen mit Ursache
 - Lernt das eigene Tempo auf Feldwegen
 
-Die App liegt direkt in diesem Ordner (`index.html`) und wird über GitHub Pages ausgeliefert.
+Adresse: https://egglihd.github.io/navi/
+
+Die App liegt direkt in diesem Ordner (`index.html`). GitHub Pages veröffentlicht den Branch `gh-pages`;
+`main` hat denselben Inhalt. Aktualisieren: beide Branches pushen (`git push origin main main:gh-pages`).
 Es ist kein Schlüssel und kein Passwort im Code: Der TomTom-Schlüssel wird nur im Browser des Geräts gespeichert.
 
 Karte: OpenFreeMap / OpenStreetMap. Routen: TomTom und BRouter. Kartendarstellung: MapLibre GL JS.
