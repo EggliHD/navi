@@ -15,6 +15,8 @@
     arriveM: 35,
     simFactor: 3,      // Simulation fährt dreimal so schnell wie echt
     fwOptimism: 1.2,   // Feldweg-Suche etwas grosszügig rechnen; entschieden wird danach mit den echten Tempi
+    smartOptimism: 1.1, // Schleichweg ohne TomTom: Feldwege so rechnen wie die Strassen (der Dienst fährt überall am Limit)
+    navPitch: 60,      // Neigung der Karte während der Fahrt (3D)
     fwMinM: 1500,      // Feldweg-Suche nur für Strecken zwischen 1.5 und 40 km Luftlinie (der Dienst ist langsam)
     fwMaxM: 40000,
     // Feldweg-Modus in zwei Stärken
@@ -29,13 +31,26 @@
     get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch { return d; } },
     set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* voll oder gesperrt: geht auch ohne */ } },
   };
+  /* Routenart: 'smart' = Schleichweg (schnellste Strecke, Feldwege wenn sie Zeit sparen),
+     'field' = möglichst viel Feldweg, 'road' = nur Strassen. */
+  function migrate(o) {
+    if (!o.routeMode) {                        // ältere Versionen kannten «tracks» (an/aus) und «fieldMode» (off/mid/strong)
+      if (o.fieldMode === 'mid' || o.fieldMode === 'strong') o.fieldStrength = o.fieldMode;
+      o.routeMode = o.tracks === false ? 'road' : 'smart';
+    }
+    delete o.tracks; delete o.fieldMode;
+    return o;
+  }
   const settings = Object.assign(
     { key: '', voice: true, traffic: true, avoidTolls: false, avoidMotorways: false, avoidFerries: false, recheckMin: 2, minGainSec: 30, speedWarn: 5, simulate: false,
-      tracks: true, trackPavedKmh: 40, trackUnpavedKmh: 25, trackRuns: 0, fieldMode: 'off' },
-    store.get('navi.settings', {})
+      routeMode: 'smart', fieldStrength: 'strong', trackPavedKmh: 40, trackUnpavedKmh: 25, trackRuns: 0,
+      mapStyle: 'map', map3d: true },
+    migrate(store.get('navi.settings', {}))
   );
-  if (!CFG.field[settings.fieldMode]) settings.fieldMode = 'off';
-  const fieldCfg = () => CFG.field[settings.fieldMode] || null;
+  if (!['smart', 'field', 'road'].includes(settings.routeMode)) settings.routeMode = 'smart';
+  if (!CFG.field[settings.fieldStrength]) settings.fieldStrength = 'strong';
+  if (settings.mapStyle !== 'sat') settings.mapStyle = 'map';
+  const fieldCfg = () => (settings.routeMode === 'field' ? CFG.field[settings.fieldStrength] : null);
   const saveSettings = () => store.set('navi.settings', settings);
   let favs = store.get('navi.favs', []);
   let recents = store.get('navi.recents', []);
@@ -59,28 +74,29 @@
     userPicked: false, fwJobs: 0, lastFw: 0, trackRun: null, freeRun: null,
     statusStale: false, limitNow: null, overSince: 0, overWarned: false, evAnn: new Set(),
     fieldPending: false, roadErr: null,
+    baseStyle: null, styleKey: '', satCh: false, satProbe: null, navPitch: 60, turn: null, turnKey: '', dlgMode: 'smart', mapErr: '',
   };
 
   let map, puck, puckEl, pin, puckOn = false;
 
   /* =====================================================================
    * Karte
+   * Der Stil kommt aus map-style.js: helle oder dunkle Karte oder Satellit, mit oder ohne 3D.
+   * Die eigenen Ebenen (Route, Stau, Feldwege, Abbiegepfeil) stecken im Stil selbst.
    * ===================================================================== */
   const EMPTY = { type: 'FeatureCollection', features: [] };
   const fc = (features) => ({ type: 'FeatureCollection', features });
   const line = (pts, props) => ({ type: 'Feature', properties: props || {}, geometry: { type: 'LineString', coordinates: pts } });
-  const widthBy = (extra) => ['interpolate', ['linear'], ['zoom'], 6, 3 + extra, 12, 6 + extra, 16, 10 + extra, 19, 18 + extra];
+  const darkQuery = matchMedia('(prefers-color-scheme: dark)');
+  const navPitchTarget = (near) => (settings.map3d ? (near ? CFG.navPitch - 10 : CFG.navPitch) : 0);
 
-  async function loadStyle() {
-    const dark = matchMedia('(prefers-color-scheme: dark)').matches;
-    for (const url of dark ? [CFG.styleDark, CFG.styleLight] : [CFG.styleLight]) {
-      try {
-        const r = await fetch(url);
-        if (r.ok) { S.styleUrl = url; return url; }
-      } catch { /* nächste Quelle versuchen */ }
-    }
+  async function loadBaseStyle() {
+    try {
+      const r = await fetch(CFG.styleLight);
+      if (r.ok) { const j = await r.json(); if (j && Array.isArray(j.layers)) return j; }
+    } catch { /* Notlösung unten */ }
     // Notlösung, falls die Gratis-Karte nicht erreichbar ist: TomTom-Kacheln (brauchen den Schlüssel) oder leere Fläche.
-    const style = { version: 8, sources: {}, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': dark ? '#1b2622' : '#e4ebe7' } }] };
+    const style = { version: 8, sources: {}, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#e4ebe7' } }] };
     if (settings.key) {
       style.sources.base = { type: 'raster', tiles: [`${CFG.tomtom}/map/1/tile/basic/main/{z}/{x}/{y}.png?key=${encodeURIComponent(settings.key)}&tileSize=256`], tileSize: 256, maxzoom: 22, attribution: '© TomTom' };
       style.layers.push({ id: 'base', type: 'raster', source: 'base' });
@@ -90,29 +106,79 @@
     return style;
   }
 
+  function styleOpts() {
+    const sat = settings.mapStyle === 'sat';
+    return {
+      theme: darkQuery.matches ? 'dark' : 'light',
+      sat, satCh: sat && S.satCh,
+      map3d: !!settings.map3d,
+      terrain: sat && !!settings.map3d && S.mode === 'nav',     // 3D-Gelände: im Satellitenbild während der Fahrt
+      flowTpl: settings.traffic && settings.key && S.flowTpl ? S.flowTpl : null,
+    };
+  }
+
+  /* Ansicht anwenden. MapLibre ändert nur, was sich unterscheidet; die Daten der eigenen Ebenen kommen danach neu. */
+  function applyStyle() {
+    if (!map || !S.baseStyle) return;
+    const o = styleOpts(), key = JSON.stringify(o);
+    if (key === S.styleKey) return;
+    S.styleKey = key;
+    S.layersReady = false;
+    map.setStyle(window.NaviStyle.build(S.baseStyle, o));
+    onStyle();
+  }
+
+  function onStyle() {
+    let ok = false;
+    try { ok = !!map.getSource('route'); } catch { ok = false; }
+    if (!ok) return;                             // der Stil lädt noch ganz neu: «style.load» meldet sich
+    ensureImages();
+    S.layersReady = true;
+    redraw();
+    drawTurn();
+  }
+
+  /* Pfeilspitze für den Abbiegepfeil (zeigt nach oben, die Karte dreht sie in Fahrtrichtung) */
+  function ensureImages() {
+    if (map.hasImage('navi-turn-head')) return;
+    const n = 64, c = document.createElement('canvas');
+    c.width = c.height = n;
+    const g = c.getContext('2d');
+    g.beginPath(); g.moveTo(n / 2, 5); g.lineTo(n - 9, n - 14); g.lineTo(n / 2, n - 25); g.lineTo(9, n - 14); g.closePath();
+    g.lineJoin = 'round'; g.lineWidth = 6; g.strokeStyle = '#08204D'; g.stroke();
+    g.fillStyle = '#fff'; g.fill();
+    map.addImage('navi-turn-head', g.getImageData(0, 0, n, n), { pixelRatio: 2 });
+  }
+
   async function initMap() {
     const view = store.get('navi.view', CFG.startView);
+    S.baseStyle = await loadBaseStyle();
+    const o = styleOpts();
+    S.styleKey = JSON.stringify(o);
     map = new maplibregl.Map({
       container: 'map',
-      style: await loadStyle(),
+      style: window.NaviStyle.build(S.baseStyle, o),
       center: view.c, zoom: view.z,
       attributionControl: false,
-      maxPitch: 60,
+      maxPitch: 70,
       fadeDuration: 0,
     });
     map.addControl(new maplibregl.AttributionControl({ compact: true }), 'bottom-left');
     map.touchZoomRotate.disableRotation();
+    map.on('error', (e) => { S.mapErr = e && e.error ? String(e.error.message || e.error) : 'Kartenfehler'; });
 
     puckEl = document.createElement('div');
     puckEl.className = 'puck';
     puck = new maplibregl.Marker({ element: puckEl, rotationAlignment: 'map', pitchAlignment: 'map' });
 
     const pinEl = document.createElement('div');
-    pinEl.innerHTML = '<svg class="pin" viewBox="0 0 34 44"><path d="M17 1C8.2 1 1 8 1 16.7 1 28.4 17 43 17 43s16-14.6 16-26.3C33 8 25.8 1 17 1z" fill="#c0261f" stroke="#fff" stroke-width="2"/><circle cx="17" cy="16.5" r="5.5" fill="#fff"/></svg>';
+    pinEl.innerHTML = '<svg class="pin" viewBox="0 0 34 44"><path d="M17 1C8.2 1 1 8 1 16.7 1 28.4 17 43 17 43s16-14.6 16-26.3C33 8 25.8 1 17 1z" fill="#d5231b" stroke="#fff" stroke-width="2"/><circle cx="17" cy="16.5" r="5.5" fill="#fff"/></svg>';
     pin = new maplibregl.Marker({ element: pinEl, anchor: 'bottom' });
 
-    map.on('style.load', installLayers);
-    if (map.isStyleLoaded()) installLayers();
+    map.on('style.load', onStyle);
+    map.on('styleimagemissing', (e) => { if (e.id === 'navi-turn-head') ensureImages(); });
+    if (map.isStyleLoaded()) onStyle();
+    darkQuery.addEventListener('change', applyStyle);
 
     // Nutzer bewegt die Karte selbst: Mitführen pausieren.
     for (const ev of ['dragstart', 'zoomstart', 'rotatestart', 'pitchstart']) {
@@ -136,6 +202,7 @@
         const c = map.getCenter();
         store.set('navi.view', { c: [+c.lng.toFixed(5), +c.lat.toFixed(5)], z: +map.getZoom().toFixed(2) });
         refreshIncidents(false);
+        checkSatCoverage();
       }, 800);
     });
 
@@ -166,50 +233,6 @@
     });
   }
 
-  /* Route und Verkehr gehören über die Strassen, aber unter die Beschriftungen:
-     die erste Textebene suchen, die nach der letzten Strassenebene kommt. */
-  function labelLayerId() {
-    const layers = (map.getStyle() && map.getStyle().layers) || [];
-    let lastRoad = -1;
-    layers.forEach((l, i) => { if (l.type === 'line' && l['source-layer'] === 'transportation') lastRoad = i; });
-    const l = layers.find((x, i) => i > lastRoad && x.type === 'symbol' && x.layout && x.layout['text-field']);
-    return l ? l.id : undefined;
-  }
-
-  /* Im dunklen Kartenstil sind die Strassen fast schwarz auf schwarz: etwas aufhellen, damit man Kreuzungen erkennt. */
-  function brightenDarkRoads() {
-    const style = map.getStyle();
-    if (!style || !/dark/i.test(String(style.name || '') + ' ' + String(S.styleUrl || ''))) return;
-    for (const l of style.layers || []) {
-      if (l.type !== 'line' || l['source-layer'] !== 'transportation' || /rail|transit|ferry|aeroway/i.test(l.id)) continue;
-      try { map.setPaintProperty(l.id, 'line-color', /casing/i.test(l.id) ? '#1d2623' : /motorway|trunk|major|primary/i.test(l.id) ? '#6f7f78' : '#4b5953'); } catch { /* Ebene ohne Farbe */ }
-    }
-  }
-
-  function installLayers() {
-    if (map.getSource('route')) { S.layersReady = true; return; }
-    brightenDarkRoads();
-    const before = labelLayerId();
-    const round = { 'line-join': 'round', 'line-cap': 'round' };
-    map.addSource('alts', { type: 'geojson', data: EMPTY });
-    map.addSource('route', { type: 'geojson', data: EMPTY });
-    map.addSource('jams', { type: 'geojson', data: EMPTY });
-    map.addSource('tracks', { type: 'geojson', data: EMPTY });
-    map.addLayer({ id: 'alts-case', type: 'line', source: 'alts', layout: round, paint: { 'line-color': '#56657c', 'line-width': widthBy(3), 'line-opacity': 0.7 } }, before);
-    map.addLayer({ id: 'alts-line', type: 'line', source: 'alts', layout: round, paint: { 'line-color': '#b4c2d8', 'line-width': widthBy(0) } }, before);
-    map.addLayer({ id: 'route-case', type: 'line', source: 'route', layout: round, paint: { 'line-color': '#0b3aa6', 'line-width': widthBy(3) } }, before);
-    map.addLayer({ id: 'route-line', type: 'line', source: 'route', layout: round, paint: { 'line-color': '#2f7bff', 'line-width': widthBy(0) } }, before);
-    map.addLayer({
-      id: 'jams-line', type: 'line', source: 'jams', layout: round,
-      paint: { 'line-color': ['match', ['get', 'mag'], 1, '#ffa31a', 2, '#f25c05', 3, '#c81e1e', 4, '#4d0d0d', '#ffa31a'], 'line-width': widthBy(0) },
-    }, before);
-    // Feldweg-Abschnitte der Route: gelb gestrichelt auf der blauen Linie
-    map.addLayer({ id: 'tracks-line', type: 'line', source: 'tracks', layout: { 'line-join': 'round', 'line-cap': 'butt' }, paint: { 'line-color': '#ffd23f', 'line-width': widthBy(-2), 'line-dasharray': [1.4, 1.1] } }, before);
-    S.layersReady = true;
-    redraw();
-    installFlow();
-  }
-
   /* Verkehrslage als farbige Linien über der Karte (TomTom-Kacheln). */
   async function pickFlowTiles(key) {
     const k = encodeURIComponent(key);
@@ -227,11 +250,10 @@
   }
 
   async function installFlow() {
-    if (!S.layersReady) return;
+    if (!map) return;
     const want = settings.traffic && !!settings.key;
     if (!want) {
-      if (map.getLayer('flow')) map.removeLayer('flow');
-      if (map.getSource('flow')) map.removeSource('flow');
+      applyStyle();
       syncTrafficButton();
       clearIncidents();
       return;
@@ -239,23 +261,56 @@
     if (S.flowKey !== settings.key) {
       S.flowKey = settings.key;
       S.flowTpl = null;
-      if (map.getLayer('flow')) map.removeLayer('flow');
-      if (map.getSource('flow')) map.removeSource('flow');
       const tpl = await pickFlowTiles(settings.key);
       if (S.flowKey !== settings.key) return;
       S.flowTpl = tpl;
     }
-    if (S.flowTpl && settings.traffic && !map.getSource('flow')) {
-      map.addSource('flow', { type: 'raster', tiles: [S.flowTpl], tileSize: 512, minzoom: 5, maxzoom: 15, attribution: 'Verkehr © TomTom' });
-      map.addLayer({ id: 'flow', type: 'raster', source: 'flow', paint: { 'raster-opacity': 0.85 } }, map.getLayer('alts-case') ? 'alts-case' : undefined);
-    }
+    applyStyle();
     syncTrafficButton();
     refreshIncidents(true);
   }
 
+  /* Zeigt das Schweizer Luftbild hier etwas? Ausserhalb liefert es weisse Kacheln; dann bleibt das weltweite Bild allein. */
+  async function checkSatCoverage(lngLat) {
+    if (settings.mapStyle !== 'sat' || !map) return;
+    const NS = window.NaviStyle;
+    const c = lngLat || map.getCenter().toArray();
+    const t = NS.tileAt(c[0], c[1], 14), key = t.x + '/' + t.y;
+    if (S.satProbe === key) return;
+    S.satProbe = key;
+    let ok = false;
+    try {
+      const r = await fetchT(NS.tileUrl(NS.SRC.satCh, t), null, 8000);
+      ok = r.ok && (await r.blob()).size > 900;
+    } catch { ok = false; }
+    if (S.satProbe !== key || ok === S.satCh) return;
+    S.satCh = ok;
+    applyStyle();
+  }
+
+  function setMapStyle(v) {
+    if ((v !== 'map' && v !== 'sat') || v === settings.mapStyle) return;
+    settings.mapStyle = v;
+    saveSettings();
+    S.satProbe = null;
+    applyStyle();
+    syncMapButtons();
+    checkSatCoverage(S.mode === 'nav' && S.pos ? S.pos.lngLat : null);
+  }
+
+  function toggle3d() {
+    settings.map3d = !settings.map3d;
+    saveSettings();
+    applyStyle();
+    syncMapButtons();
+    if (S.mode === 'nav') { S.navPitch = navPitchTarget(false); if (S.follow) recenter(); }
+    else map.easeTo({ pitch: settings.map3d ? 55 : 0, duration: 500 });   // ausserhalb der Fahrt: Karte kippen, damit man den Unterschied sieht
+    toast(settings.map3d ? '3D-Ansicht ein' : '3D-Ansicht aus');
+  }
+
   function setData(id, data) {
-    const s = map && map.getSource(id);
-    if (s) s.setData(data);
+    const src = map && map.getSource(id);
+    if (src) src.setData(data);
   }
 
   function drawRoute(r) {
@@ -275,6 +330,13 @@
     } else {
       setData('alts', EMPTY); setData('route', EMPTY); setData('jams', EMPTY); setData('tracks', EMPTY);
     }
+  }
+
+  /* Abbiegepfeil an der nächsten Abzweigung (nur während der Fahrt) */
+  function drawTurn() {
+    if (!S.layersReady) return;
+    const t = S.mode === 'nav' ? S.turn : null;
+    setData('turn', t ? fc([line(t.line), { type: 'Feature', properties: { bearing: t.bearing }, geometry: { type: 'Point', coordinates: t.tip } }]) : EMPTY);
   }
 
   function boundsOf(pts) {
@@ -323,7 +385,8 @@
     const bar = $('navbar');
     // Querformat: die Leisten stehen links, also das Auto in die freie rechte Hälfte rücken.
     if (!bar.hidden && w - bar.offsetWidth > 240) return { top: Math.round(h * 0.3), bottom: 0, left: bar.offsetWidth, right: 0 };
-    return { top: Math.round(h * 0.36), bottom: dockHeight(), left: 0, right: 0 };
+    // In 3D steht das Auto weiter unten, damit viel Strecke voraus zu sehen ist.
+    return { top: Math.round(h * (settings.map3d ? 0.44 : 0.36)), bottom: dockHeight(), left: 0, right: 0 };
   }
 
   function frame(now) {
@@ -339,7 +402,7 @@
     puck.setLngLat(p);
     puck.setRotation(S.mode === 'nav' ? b : 0);
     if (S.follow && !S.touching) {
-      if (S.mode === 'nav') map.jumpTo({ center: p, bearing: b, pitch: 55, zoom: S.navZoom, padding: navPadding() });
+      if (S.mode === 'nav') map.jumpTo({ center: p, bearing: b, pitch: S.navPitch, zoom: S.navZoom, padding: navPadding() });
       else if (S.mode === 'idle') map.jumpTo({ center: p });
     }
     if (k < 1) anim.raf = requestAnimationFrame(frame);
@@ -361,7 +424,7 @@
     S.follow = true;
     const here = anim.cur ? anim.cur.p : S.pos.lngLat;
     if (S.mode === 'nav') {
-      map.easeTo({ center: here, bearing: anim.cur ? anim.cur.b : 0, pitch: 55, zoom: S.navZoom, padding: navPadding(), duration: 500 });
+      map.easeTo({ center: here, bearing: anim.cur ? anim.cur.b : 0, pitch: S.navPitch, zoom: S.navZoom, padding: navPadding(), duration: 500 });
     } else {
       map.easeTo({ center: here, zoom: Math.max(map.getZoom(), 15), bearing: 0, pitch: 0, duration: 500 });
     }
@@ -654,13 +717,21 @@
     planRoute();
   }
 
+  const KIND = {
+    smart: { tag: 'Schleichweg', name: 'Schleichweg', busy: 'Route wird berechnet …', down: 'Der Routendienst antwortet gerade nicht.' },
+    field: { tag: 'Feldweg', name: 'Feldweg-Modus', busy: 'Feldweg-Route wird berechnet …', down: 'Der Feldweg-Dienst antwortet gerade nicht.' },
+    road: { tag: 'Strasse', name: 'Nach Karte', busy: 'Route wird berechnet …', down: 'Der Routendienst antwortet gerade nicht.' },
+  };
+
   async function planRoute() {
     const seq = ++S.planSeq;
     const dest = S.dest;
+    const mode = settings.routeMode;
     $('btnStart').disabled = true;
     $('routeList').replaceChildren();
     S.options = []; S.selected = 0; S.userPicked = false;
     S.fieldPending = false; S.roadErr = null;
+    routeNote();
     redraw();
 
     let from = S.pos ? S.pos.lngLat : null;
@@ -672,17 +743,17 @@
       map.easeTo({ center: dest.lngLat, zoom: Math.max(map.getZoom(), 13), duration: 500 });
       return;
     }
-    // Feldweg-Modus: Die Route kommt aus den Kartendaten und braucht keinen TomTom-Schlüssel.
-    const field = !!fieldCfg() && fieldInRange(from, dest.lngLat);
-    if (!settings.key && !field) {
-      routeMsg(fieldCfg()
-        ? 'Der Feldweg-Modus rechnet nur bis ' + Math.round(CFG.fwMaxM / 1000) + ' km Luftlinie. Für längere Strecken fehlt der TomTom-Schlüssel.'
-        : 'Für Routen mit Live-Verkehr fehlt noch der TomTom-Schlüssel.', false, 'Schlüssel eingeben', openSettings);
+    // Ohne TomTom-Schlüssel und im Feldweg-Modus kommt die Route aus den Kartendaten (bis 40 km Luftlinie).
+    const km = Math.round(CFG.fwMaxM / 1000);
+    const inRange = fieldInRange(from, dest.lngLat);
+    const md = inRange && (mode === 'field' || !settings.key);
+    if (!settings.key && !md) {
+      routeMsg('Ohne TomTom-Schlüssel rechnet die App nur bis ' + km + ' km Luftlinie.', false, 'Schlüssel eingeben', openSettings);
       map.easeTo({ center: dest.lngLat, zoom: Math.max(map.getZoom(), 13), duration: 500 });
       return;
     }
-    routeMsg(field && !settings.key ? 'Feldweg-Route wird berechnet …' : 'Route wird berechnet …');
-    if (field) planField(seq, from, dest);       // läuft nebenher, der Dienst braucht einige Sekunden
+    routeMsg(md && !settings.key ? KIND[mode].busy : 'Route wird berechnet …');
+    if (md) planField(seq, from, dest, mode);       // läuft nebenher, der Dienst braucht einige Sekunden
     if (!settings.key) return;
     try {
       const routes = await fetchRoutes(from, dest.lngLat, { heading: drivingHeading() });
@@ -692,22 +763,26 @@
       S.options = fieldOpt ? [fieldOpt, ...routes] : routes;
       S.selected = S.userPicked && chosen ? Math.max(0, S.options.indexOf(chosen)) : 0;
       routeMsg(S.fieldPending ? 'Feldweg-Route wird gesucht …' : null);
-      renderOptions();
-      redraw();
-      fitRoute(S.options[S.selected].pts);
-      $('btnStart').disabled = false;
+      showOptions();
       refreshIncidents(false);
-      if (!field) {
-        if (fieldCfg()) toast('Feldweg-Modus nur bis ' + Math.round(CFG.fwMaxM / 1000) + ' km Luftlinie – hier die schnellste Route', '', 6000);
-        searchFeldwegForPreview(seq, from, dest);
-      }
-      else if (!fieldOpt && !S.fieldPending) toast('Feldweg-Dienst antwortet nicht – nur die schnellste Route', '', 6000);
+      if (mode === 'smart') searchFeldwegForPreview(seq, from, dest);
+      else if (mode === 'field' && !inRange) toast('Feldweg-Modus nur bis ' + km + ' km Luftlinie – hier die schnellste Route', '', 6000);
+      else if (mode === 'field' && !fieldOpt && !S.fieldPending) toast('Feldweg-Dienst antwortet nicht – nur die schnellste Route', '', 6000);
     } catch (e) {
       if (seq !== S.planSeq) return;
       if (S.options.some((o) => o.field)) { toast('Kein Vergleich mit der schnellsten Route: ' + shortErr(e), '', 6000); return; }
       if (S.fieldPending) { S.roadErr = e; routeMsg('Feldweg-Route wird berechnet …'); return; }
+      // TomTom fällt aus: nach Karte rechnen, statt gar keine Route zu zeigen.
+      if (mode !== 'field' && inRange && e.code !== 'noroute') { S.roadErr = e; routeMsg('Route wird nach Karte berechnet …'); planField(seq, from, dest, mode); return; }
       showRouteError(e);
     }
+  }
+
+  function showOptions() {
+    renderOptions();
+    redraw();
+    fitRoute(S.options[S.selected].pts);
+    $('btnStart').disabled = false;
   }
 
   function showRouteError(e) {
@@ -715,16 +790,16 @@
     else routeMsg((e && e.message) || 'Route konnte nicht berechnet werden.', true, 'Nochmals versuchen', planRoute);
   }
 
-  /* Feldweg-Modus: ganze Route aus den Kartendaten holen und als erste Wahl anbieten. */
+  /* Route aus den Kartendaten (ohne TomTom): reicht bis 40 km Luftlinie, weil der Dienst langsam ist. */
   function fieldInRange(from, to) {
     const d = C.haversine(from, to);
     return d >= CFG.fieldMinM && d <= CFG.fwMaxM;
   }
 
-  function planField(seq, from, dest) {
+  function planField(seq, from, dest, kind) {
     S.fieldPending = true;
     const live = () => seq === S.planSeq && S.mode === 'preview' && S.dest === dest;
-    fieldRoute(from, dest.lngLat, drivingHeading())
+    fieldRoute(from, dest.lngLat, drivingHeading(), kind)
       .then((r) => {
         if (!live()) return;
         S.fieldPending = false;
@@ -732,19 +807,45 @@
         S.options = [r, ...S.options.filter((o) => !o.field)];
         S.selected = S.userPicked && chosen ? Math.max(0, S.options.indexOf(chosen)) : 0;
         routeMsg(null);
-        renderOptions();
-        redraw();
-        fitRoute(S.options[S.selected].pts);
-        $('btnStart').disabled = false;
+        showOptions();
+        if (S.roadErr && settings.key) toast((kind === 'field' ? 'Kein Vergleich mit der schnellsten Route: ' : 'Ohne Live-Verkehr: ') + shortErr(S.roadErr), '', 6000);
       })
       .catch(() => {
         if (!live()) return;
         S.fieldPending = false;
         if (S.options.length) { routeMsg(null); toast('Feldweg-Dienst antwortet nicht – nur die schnellste Route', '', 6000); }
         else if (S.roadErr) showRouteError(S.roadErr);
-        else if (!settings.key) routeMsg('Der Feldweg-Dienst antwortet gerade nicht.', true, 'Nochmals versuchen', planRoute);
+        else if (!settings.key) routeMsg(KIND[kind].down, true, 'Nochmals versuchen', planRoute);
         // sonst läuft die TomTom-Abfrage noch und meldet sich selbst
       });
+  }
+
+  /* Hinweis unter der Routenliste, wenn die gewählte Route ohne Live-Verkehr gerechnet ist */
+  function routeNote() {
+    const el = $('routeNote');
+    const r = S.options[S.selected];
+    el.replaceChildren();
+    el.hidden = !(r && r.field);
+    if (el.hidden) return;
+    el.append('Nach Karte gerechnet, ohne Live-Verkehr. ');
+    if (!settings.key) {
+      const b = document.createElement('button');
+      b.type = 'button'; b.textContent = 'Live-Verkehr einrichten';
+      b.addEventListener('click', openSettings);
+      el.append(b);
+    }
+  }
+
+  function syncModeSeg() {
+    for (const b of $('modeSeg').children) b.setAttribute('aria-checked', String(b.dataset.mode === settings.routeMode));
+  }
+
+  function setRouteMode(mode) {
+    if (!KIND[mode] || mode === settings.routeMode) return;
+    settings.routeMode = mode;
+    saveSettings();
+    syncModeSeg();
+    if (S.mode === 'preview' && S.dest) planRoute();
   }
 
   function routeMsg(text, isErr, btnLabel, btnFn) {
@@ -767,48 +868,50 @@
     list.replaceChildren();
     const best = S.options.reduce((a, b) => (b.time < a.time ? b : a), S.options[0]);
     const fastestRoad = S.options.find((o) => !o.field);
+    const el = (cls, text) => { const x = document.createElement('span'); if (cls) x.className = cls; if (text != null) x.textContent = text; return x; };
     S.options.forEach((r, i) => {
       const b = document.createElement('button');
       b.type = 'button'; b.className = 'route';
       b.setAttribute('role', 'radio');
       b.setAttribute('aria-checked', String(i === S.selected));
-      const t = document.createElement('span'); t.className = 'rt-time'; t.textContent = C.fmtDur(r.time);
-      const tag = document.createElement('span');
       const slower = r.time - best.time;
-      if (r.field) { tag.className = 'rt-tag field'; tag.textContent = 'Feldweg-Modus' + (slower >= 60 ? ' · +' + C.fmtDur(slower) : ''); }
-      else if (r === fastestRoad && slower < 60) { tag.className = 'rt-tag fast'; tag.textContent = 'Schnellste'; }
-      else { tag.className = 'rt-tag slow'; tag.textContent = '+' + C.fmtDur(Math.max(60, slower)); }
-      const sub = document.createElement('span'); sub.className = 'rt-sub';
-      sub.append(C.fmtDist(r.length) + ' · Ankunft ' + C.fmtClock(new Date(Date.now() + r.time * 1000)) + (r.field ? '' : ' · '));
-      const tr = document.createElement('span');
+      const side = el('rt-side');
       if (r.field) {
-        tr.className = 'fw line';
-        const fwLen = C.trackLength(r);
-        tr.textContent = (fwLen >= 100 ? C.fmtDist(fwLen) + ' Feldweg' : 'kein Feldweg möglich') + ' · ' + (r.village >= 100 ? C.fmtDist(r.village) + ' innerorts' : 'kein Dorf');
+        if (slower >= 60) side.append(el('rt-plus', '+' + C.fmtDur(slower)));
+        side.append(el('rt-tag ' + r.kind, KIND[r.kind].tag));
+      } else if (r === fastestRoad && slower < 60) {
+        side.append(el('rt-tag fast', 'Schnellste'));
+      } else {
+        side.append(el('rt-tag slow', '+' + C.fmtDur(Math.max(60, slower))));
       }
-      else if (r.delay >= 60) {
+      const meta = el('rt-meta');
+      meta.append(el('', C.fmtDist(r.length)), el('', 'Ankunft ' + C.fmtClock(new Date(Date.now() + r.time * 1000))));
+      const info = el('rt-info');
+      const fwLen = C.trackLength(r);
+      if (fwLen >= 100) info.append(el('fw', C.fmtDist(fwLen) + ' Feldweg'));
+      if (r.field) {
+        if (r.kind === 'field') {
+          if (fwLen < 100) info.append(el('vil', 'kein Feldweg möglich'));
+          info.append(el('vil', r.village >= 100 ? C.fmtDist(r.village) + ' innerorts' : 'kein Dorf'));
+        }
+      } else if (r.delay >= 60) {
         const worst = r.jams.slice().sort((x, y) => y.delay - x.delay)[0];
-        tr.className = 'jam';
-        tr.textContent = '+' + C.fmtDur(r.delay) + ' ' + (worst && worst.cause ? worst.cause : 'Stau');
+        info.append(el('jam', '+' + C.fmtDur(r.delay) + ' ' + (worst && worst.cause ? worst.cause : 'Stau')));
+      } else {
+        info.append(el('free', 'freie Fahrt'));
       }
-      else { tr.className = 'free'; tr.textContent = 'freie Fahrt'; }
-      sub.appendChild(tr);
-      if (r.hybrid && !r.field) {
-        const fw = document.createElement('span');
-        fw.className = 'fw';
-        fw.textContent = C.fmtDist(C.trackLength(r)) + ' Feldweg';
-        sub.append(' · ', fw);
-      }
-      b.append(t, tag, sub);
+      b.append(el('rt-time', C.fmtDur(r.time)), side, meta, info);
       b.addEventListener('click', () => { S.userPicked = true; selectOption(i); });
       list.appendChild(b);
     });
+    routeNote();
   }
 
   function selectOption(i) {
     if (!S.options[i]) return;
     S.selected = i;
     [...$('routeList').children].forEach((el, k) => el.setAttribute('aria-checked', String(k === i)));
+    routeNote();
     redraw();
   }
 
@@ -826,6 +929,8 @@
     S.busy = false;
     S.follow = true;
     S.navZoom = 16.6;
+    S.navPitch = navPitchTarget(false);
+    S.turn = null; S.turnKey = '';
     S.trackRun = null;
     S.evAnn.clear();
     S.limitNow = null; S.overSince = 0; S.overWarned = false;
@@ -836,7 +941,7 @@
     S.checkedAt = new Date();
     markChecked();
     wakeOn();
-    if (r.field) toast('Feldweg-Modus: Fahrverbote vor Ort gelten, auch wenn sie in der Karte fehlen', '', 7000);
+    if (C.trackLength(r) >= 100) toast('Fahrverbote vor Ort gelten, auch wenn sie in der Karte fehlen', '', 7000);
     const first = C.nextInstruction(r, 0);
     speak('Los gehts.' + (first && !C.isArrival(first.ins) && first.ins.msg && first.dist < 400 ? ' ' + first.ins.msg : ''), true);
     if (settings.simulate) startSim();
@@ -911,8 +1016,13 @@
     }
 
     const kmh = speed * 3.6;
-    const zTarget = kmh <= 30 ? 17.2 : kmh >= 130 ? 15.3 : 17.2 - ((kmh - 30) / 100) * 1.9;
+    // Kamera: je schneller, desto weiter weg; kurz vor dem Abbiegen näher heran und etwas steiler von oben.
+    const nxt = S.prog ? C.nextInstruction(r, S.prog.along) : null;
+    const near = !!nxt && nxt.dist < 180 && !C.isArrival(nxt.ins);
+    const zTarget = Math.min(17.6, (kmh <= 30 ? 17.2 : kmh >= 130 ? 15.3 : 17.2 - ((kmh - 30) / 100) * 1.9) + (near ? 0.4 : 0));
     S.navZoom += (zTarget - S.navZoom) * 0.12;
+    S.navPitch += (navPitchTarget(near) - S.navPitch) * 0.15;
+    if (settings.mapStyle === 'sat') checkSatCoverage(fix.lngLat);
     $('spVal').textContent = String(Math.round(kmh));
     const here = S.prog ? S.prog.along : 0;
     updateSpeedLimit(on ? C.limitAt(r, here) : null, kmh, now);
@@ -972,6 +1082,17 @@
     $('nbRest').textContent = C.fmtDur(restT) + ' · ' + C.fmtDist(C.remainingDist(r, along));
 
     const nx = C.nextInstruction(r, along);
+    // Der Hinweis ist ein Wegweiser: Blau = Strasse, Grün = Autobahn, Gelb = Feldweg.
+    const cls = signClass(nx ? nx.ins : null);
+    $('banner').classList.toggle('track', cls === 'track');
+    $('banner').classList.toggle('motorway', cls === 'motorway');
+    // Abbiegepfeil auf der Karte
+    const tkey = nx && !C.isArrival(nx.ins) ? Math.round(nx.ins.off) + '|' + Math.round(r.length) : '';
+    if (tkey !== S.turnKey) {
+      S.turnKey = tkey;
+      S.turn = tkey ? C.turnArrow(r, nx.ins.off, 40, nx.ins.junction === 'ROUNDABOUT' ? 70 : 45) : null;
+      drawTurn();
+    }
     if (!nx) {
       $('bnDist').textContent = C.fmtDist(C.remainingDist(r, along));
       $('bnText').textContent = S.dest ? S.dest.name : 'Ziel';
@@ -1002,6 +1123,13 @@
     }
   }
 
+  function signClass(ins) {
+    if (!ins || C.isArrival(ins)) return 'road';
+    if (ins.street === 'Feldweg' || / auf den Feldweg$/.test(ins.msg || '')) return 'track';
+    if (/MOTORWAY|FREEWAY|HIGHWAY/.test(ins.maneuver || '') || (ins.roadNumbers || []).some((x) => /^A\s?\d/.test(x))) return 'motorway';
+    return 'road';
+  }
+
   function setIcon(kind) {
     const key = JSON.stringify(kind);
     if (key === lastIconKey) return;
@@ -1014,6 +1142,7 @@
     S.prog = S.pos ? C.locate(route, S.pos.lngLat, 0, CFG.offRouteM) : null;
     if (S.prog && S.prog.dist > 120) S.prog = null;
     S.offCount = 0;
+    S.turnKey = '';
     redraw();
     updateGuidance(S.pos ? S.pos.speed || 0 : 0, false);
   }
@@ -1027,9 +1156,10 @@
     if (S.rerouteN === 1) speak('Route wird neu berechnet.', true);
     try {
       let next = null;
-      if (S.route.field && fieldCfg() && fieldInRange(S.pos.lngLat, S.dest.lngLat)) {
-        // Feldweg-Modus bleibt Feldweg-Modus. Der Dienst braucht einige Sekunden; das Auto fährt inzwischen weiter.
-        try { next = await fieldRoute(S.pos.lngLat, S.dest.lngLat, drivingHeading()); } catch { next = null; }
+      if (S.route.field && fieldInRange(S.pos.lngLat, S.dest.lngLat)) {
+        // Eine Route nach Karte bleibt bei ihrer Art (Schleichweg, Feldweg, Strasse). Der Dienst braucht einige Sekunden; das Auto fährt inzwischen weiter.
+        const kind = S.route.kind || 'smart';
+        try { next = await fieldRoute(S.pos.lngLat, S.dest.lngLat, drivingHeading(), kind); } catch { next = null; }
         if (S.mode !== 'nav') return;
         if (next) {
           const loc = C.locate(next, S.pos.lngLat, 0, CFG.offRouteM);
@@ -1037,8 +1167,8 @@
           else if (S.rerouteN < 3) { S.rerouteAfter = Date.now() + 1500; if (S.offCount === 0) markChecked(); return; }   // schon woanders: gleich nochmals
           else next = null;
         }
-        if (!next && !settings.key) { setStatus('Feldweg-Dienst antwortet nicht', true); return; }
-        if (!next) toast('Feldweg-Dienst antwortet nicht – weiter auf der schnellsten Route', '', 6000);
+        if (!next && !settings.key) { setStatus(kind === 'field' ? 'Feldweg-Dienst antwortet nicht' : 'Routendienst antwortet nicht', true); return; }
+        if (!next) toast((kind === 'field' ? 'Feldweg-Dienst' : 'Routendienst') + ' antwortet nicht – weiter auf der schnellsten Route', '', 6000);
       }
       if (!next) {
         const routes = await fetchRoutes(S.pos.lngLat, S.dest.lngLat, { heading: drivingHeading(), alts: 0 });
@@ -1066,9 +1196,9 @@
 
   async function recheck(manual) {
     if (S.busy || S.mode !== 'nav' || !S.pos) return;
-    if (S.route.field) {                 // Feldweg-Modus: bewusst nicht die schnellste Strecke, also kein Wechsel
+    if (S.route.field) {                 // nach Karte gerechnet: ohne Live-Verkehr gibt es nichts zu vergleichen
       S.lastCheck = Date.now();
-      if (manual) toast('Im Feldweg-Modus bleibt die Route, wie sie ist');
+      if (manual) toast(S.route.kind === 'field' ? 'Im Feldweg-Modus bleibt die Route, wie sie ist' : 'Ohne Live-Verkehr bleibt die Route, wie sie ist');
       refreshIncidents(false);
       return;
     }
@@ -1144,18 +1274,29 @@
     finally { clearTimeout(timer); }
   }
 
+  /* Welche Rechnung der Kartendaten-Dienst machen soll: Feldweg-Modus (Stärke) oder nicht, Feldwege erlaubt?,
+     und wie grosszügig Feldwege für die Suche gerechnet werden. Ohne kind: Suche nach Abkürzungen (mit TomTom). */
+  function variantFor(kind) {
+    if (kind === 'field') { const f = CFG.field[settings.fieldStrength] || CFG.field.strong; return { field: f, offroad: true, optimism: f.optimism }; }
+    if (kind === 'road') return { field: null, offroad: false, optimism: 1 };
+    if (kind === 'smart') return { field: null, offroad: true, optimism: CFG.smartOptimism };
+    return { field: null, offroad: true, optimism: CFG.fwOptimism };
+  }
+
   /* Das Profil mit meinen Tempi beim Dienst hinterlegen (hält dort nur eine Weile, darum merken und erneuern). */
-  async function fwProfileId(field, force) {     // field = Stärke des Feldweg-Modus (aus CFG.field) oder null
-    const opt = field ? field.optimism : CFG.fwOptimism;
-    const step = (v) => Math.max(10, Math.min(100, Math.round((v * opt) / 5) * 5));
+  async function fwProfileId(v, force) {
+    const step = (x) => Math.max(10, Math.min(100, Math.round((x * v.optimism) / 5) * 5));
     const pv = step(settings.trackPavedKmh), up = step(settings.trackUnpavedKmh);
-    const key = pv + '|' + up + (field ? '|feld|' + field.village + '|' + field.main : '|schnell') + '|2';
+    const key = [pv, up, v.field ? 'feld' + v.field.village + '/' + v.field.main : 'schnell', v.offroad ? 'fw' : 'str', settings.avoidTolls ? 'maut' : '', settings.avoidMotorways ? 'ab' : '', 3].join('|');
     const all = store.get('navi.fwProfiles', {});
     const known = all[key];
     if (!force && known && Date.now() - known.ts < 6 * 3600e3) return known.id;
+    const yes = (b) => (b ? 'true' : 'false');
     const text = String(window.NAVI_FW_PROFILE || '')
       .replace('__PAVED__', String(pv)).replace('__UNPAVED__', String(up))
-      .replace('__FIELD__', field ? 'true' : 'false').replace('__VILLAGE__', String(field ? field.village : 0)).replace('__MAIN__', String(field ? field.main : 1));
+      .replace('__FIELD__', yes(v.field)).replace('__VILLAGE__', String(v.field ? v.field.village : 0)).replace('__MAIN__', String(v.field ? v.field.main : 1))
+      .replace('__OFFROAD__', yes(v.offroad))
+      .replace('__AVOIDTOLL__', yes(settings.avoidTolls)).replace('__AVOIDMW__', yes(settings.avoidMotorways));
     if (!text) throw new Error('Feldweg-Profil fehlt');
     const r = await fetchT(CFG.brouter + '/brouter/profile', { method: 'POST', body: text }, 40000);
     const j = await r.json();
@@ -1167,15 +1308,17 @@
     return j.profileid;
   }
 
-  /* Feldweg-Modus: ganze Route aus den Kartendaten, mit meinen Feldweg-Tempi gerechnet. */
-  async function fieldRoute(from, to, heading) {
-    const br = await brouterRoute(from, to, fieldCfg() || CFG.field.mid, heading);
+  /* Ganze Route aus den Kartendaten, mit meinen Feldweg-Tempi gerechnet. kind: 'smart' | 'field' | 'road' */
+  async function fieldRoute(from, to, heading, kind) {
+    const k = KIND[kind] ? kind : 'smart';
+    const br = await brouterRoute(from, to, variantFor(k), heading);
     const r = C.buildFieldRoute(br, trackSpeeds());
-    if (!r) throw new Error('Feldweg-Route leer');
+    if (!r) throw new Error('Route leer');
+    r.kind = k;
     return r;
   }
 
-  async function brouterRoute(from, to, field, heading) {
+  async function brouterRoute(from, to, variant, heading) {
     const ll = (c) => c[0].toFixed(6) + ',' + c[1].toFixed(6);
     const dir = heading != null && isFinite(heading) ? '&heading=' + (((Math.round(heading) % 360) + 360) % 360) : '';
     let last = '';
@@ -1183,7 +1326,7 @@
     for (let attempt = 0; attempt < 2; attempt++) {
       if (attempt) await sleep(2500);
       try {
-        const id = await fwProfileId(field || null, attempt > 0);
+        const id = await fwProfileId(variant || variantFor(), attempt > 0);
         const url = `${CFG.brouter}/brouter?lonlats=${ll(from)}%7C${ll(to)}&profile=${encodeURIComponent(id)}&alternativeidx=0&format=geojson&timode=2${dir}`;
         const r = await fetchT(url, null, 40000);
         last = await r.text();
@@ -1210,10 +1353,10 @@
   }
 
   async function feldwegSearch(from, to, heading) {
-    if (!settings.tracks || !settings.key) return null;
+    if (settings.routeMode !== 'smart' || !settings.key) return null;
     const d = C.haversine(from, to);
     if (d < CFG.fwMinM || d > CFG.fwMaxM) return null;
-    const br = await brouterRoute(from, to);
+    const br = await brouterRoute(from, to, variantFor());
     let secs = br.sections;
     if (!secs.length) return null;
     if (secs.length > 3) {                         // höchstens die drei längsten Feldwege (jeder kostet eine TomTom-Abfrage)
@@ -1224,7 +1367,7 @@
   }
 
   function searchFeldwegForPreview(seq, from, dest) {
-    if (!settings.tracks) return;
+    if (settings.routeMode !== 'smart') return;
     const d = C.haversine(from, dest.lngLat);
     if (d < CFG.fwMinM || d > CFG.fwMaxM) return;
     routeMsg('Feldweg-Abkürzung wird gesucht …');
@@ -1269,7 +1412,7 @@
 
   /* Unterwegs ab und zu neu suchen (nicht bei jeder Verkehrsprüfung: der Dienst ist langsam und gratis). */
   function maybeSearchFeldweg() {
-    if (!settings.tracks || S.fwJobs > 0 || S.mode !== 'nav' || !S.prog || !S.dest || S.route.field) return;
+    if (settings.routeMode !== 'smart' || S.fwJobs > 0 || S.mode !== 'nav' || !S.prog || !S.dest || S.route.field) return;
     const every = Math.max(4, settings.recheckMin * 2) * 60000;
     if (Date.now() - S.lastFw < every) return;
     const from = S.prog.point, dest = S.dest;
@@ -1344,7 +1487,7 @@
   }
 
   function learnFromMap(fix) {
-    if (fix.sim || !S.layersReady || !settings.tracks) return;
+    if (fix.sim || !S.layersReady || settings.routeMode === 'road') return;
     if (S.trackRun) { S.freeRun = null; return; }      // wird schon über die Route gelernt
     const kind = (fix.speed || 0) > 2 && (fix.acc || 0) < 30 ? trackUnderCar(fix.lngLat) : null;
     const run = S.freeRun;
@@ -1376,7 +1519,8 @@
     if (r.field) {
       let left = 0;
       for (const t of r.tracks) left += Math.max(0, t.offTo - Math.max(along, t.offFrom));
-      setStatus(left >= 100 ? 'Feldweg-Modus · noch ' + C.fmtDist(left) + ' Feldweg' : 'Feldweg-Modus · ohne Live-Verkehr', false);
+      const name = (KIND[r.kind] || KIND.smart).name;
+      setStatus(left >= 100 ? name + ' · noch ' + C.fmtDist(left) + ' Feldweg' : name + ' · ohne Live-Verkehr', false);
       return;
     }
     const ev = C.nextEvent(r, along);
@@ -1589,6 +1733,10 @@
 
   function setMode(mode) {
     S.mode = mode;
+    document.documentElement.classList.toggle('driving', mode === 'nav');
+    toggleLayers(false);
+    if (mode === 'nav') collapseAttribution();
+    if (mode !== 'nav') { S.turn = null; S.turnKey = ''; $('banner').classList.remove('track', 'motorway'); }
     $('top').hidden = mode === 'nav';
     $('sheet').hidden = mode !== 'preview';
     $('navbar').hidden = mode !== 'nav';
@@ -1603,7 +1751,9 @@
     if (mode === 'preview') { S.follow = false; }
     syncMute();
     layout();
+    applyStyle();
     redraw();
+    drawTurn();
   }
 
   let toastTimer = 0;
@@ -1649,8 +1799,25 @@
     $('btnFav').setAttribute('aria-pressed', String(!!S.dest && favs.some((f) => samePlace(f, S.dest))));
   }
   function syncKeyNotice() {
-    if (settings.key) notice('key', null);
-    else notice('key', 'Für Routen mit Live-Verkehr fehlt noch ein Gratis-Schlüssel von TomTom.', 'Einrichten', openSettings);
+    notice('key', null);                 // der Schlüssel ist freiwillig: kein Dauerhinweis mehr, nur der Vermerk bei der Route
+    routeNote();
+  }
+  function syncMapButtons() {
+    for (const b of $('styleSeg').children) b.setAttribute('aria-checked', String(b.dataset.style === settings.mapStyle));
+    $('btn3d').setAttribute('aria-pressed', String(!!settings.map3d));
+    syncTrafficButton();
+  }
+  /* Quellenangabe der Karte auf das «i» einklappen (bleibt per Tipp erreichbar); während der Fahrt braucht die Karte den Platz. */
+  function collapseAttribution() {
+    const el = document.querySelector('.maplibregl-ctrl-attrib.maplibregl-compact');
+    if (el) el.classList.remove('maplibregl-compact-show');
+  }
+  function toggleLayers(open) {
+    const el = $('layers');
+    const show = open == null ? el.hidden : !!open;
+    el.hidden = !show;
+    $('btnLayers').setAttribute('aria-expanded', String(show));
+    if (show) $('incident').hidden = true;
   }
 
   function rememberRecent(p) {
@@ -1661,10 +1828,23 @@
   }
 
   /* ---------- Einstellungen ---------- */
+  const MODE_HINT = {
+    smart: 'Schnellste Strecke. Feldwege und Nebenstrassen nimmt die App nur, wenn sie Zeit sparen.',
+    field: 'Möglichst viel Feldweg und Nebenstrasse; Dörfer und Hauptstrassen werden gemieden. Dauert länger.',
+    road: 'Schnellste Strecke nur auf Strassen, ohne Feldwege.',
+  };
+  function syncSetMode() {
+    for (const b of $('setModeSeg').children) b.setAttribute('aria-checked', String(b.dataset.mode === S.dlgMode));
+    $('modeHint').textContent = MODE_HINT[S.dlgMode] + (S.dlgMode === 'road' ? '' : ' Feldwege nur, wo sie laut Karte für Autos offen sind. Fahrverbote, die dort fehlen, kennt die App nicht.');
+    $('rowFieldStrength').hidden = S.dlgMode !== 'field';
+  }
+
   function openSettings() {
+    S.dlgMode = settings.routeMode;
+    syncSetMode();
+    $('setFieldStrength').value = settings.fieldStrength;
     $('setKey').value = settings.key;
     $('setVoice').checked = settings.voice;
-    $('setTraffic').checked = settings.traffic;
     $('setRecheck').value = String(settings.recheckMin);
     $('setGain').value = String(settings.minGainSec);
     $('setSpeedWarn').value = String(settings.speedWarn);
@@ -1672,14 +1852,13 @@
     $('setMotorways').checked = settings.avoidMotorways;
     $('setFerries').checked = settings.avoidFerries;
     $('setSim').checked = settings.simulate;
-    $('setTracks').checked = settings.tracks;
-    $('setFieldMode').value = settings.fieldMode;
     $('setTrackPaved').value = String(Math.round(settings.trackPavedKmh));
     $('setTrackUnpaved').value = String(Math.round(settings.trackUnpavedKmh));
     $('trackState').textContent = settings.trackRuns
       ? 'Angepasst aus ' + settings.trackRuns + (settings.trackRuns === 1 ? ' Feldweg-Fahrt' : ' Feldweg-Fahrten') + '. Die App lernt bei jeder weiteren dazu.'
       : 'Das sind Startwerte. Die App passt sie an, sobald du Feldwege fährst.';
-    keyState(settings.key ? 'Schlüssel ist gespeichert.' : 'Ohne Schlüssel gibt es Karte und Suche, aber keine Routen.', '');
+    keyState(settings.key ? 'Schlüssel ist gespeichert.' : 'Noch kein Schlüssel gespeichert.', '');
+    toggleLayers(false);
     const d = $('dlg');
     if (typeof d.showModal === 'function') d.showModal(); else d.setAttribute('open', '');
   }
@@ -1691,10 +1870,10 @@
   }
 
   function readSettings() {
-    const before = { key: settings.key, tolls: settings.avoidTolls, mw: settings.avoidMotorways, fer: settings.avoidFerries, sim: settings.simulate, fw: [settings.tracks, settings.fieldMode, Math.round(settings.trackPavedKmh), Math.round(settings.trackUnpavedKmh)].join() };
+    const snap = () => [settings.key, settings.avoidTolls, settings.avoidMotorways, settings.avoidFerries, settings.simulate, settings.routeMode, settings.fieldStrength, Math.round(settings.trackPavedKmh), Math.round(settings.trackUnpavedKmh)].join();
+    const before = snap();
     settings.key = $('setKey').value.trim();
     settings.voice = $('setVoice').checked;
-    settings.traffic = $('setTraffic').checked;
     settings.recheckMin = Math.max(1, Math.min(10, parseInt($('setRecheck').value, 10) || 2));
     settings.minGainSec = Math.max(10, Math.min(600, parseInt($('setGain').value, 10) || 30));
     settings.speedWarn = Math.max(0, Math.min(30, parseInt($('setSpeedWarn').value, 10) || 0));
@@ -1702,8 +1881,8 @@
     settings.avoidMotorways = $('setMotorways').checked;
     settings.avoidFerries = $('setFerries').checked;
     settings.simulate = $('setSim').checked;
-    settings.tracks = $('setTracks').checked;
-    settings.fieldMode = CFG.field[$('setFieldMode').value] ? $('setFieldMode').value : 'off';
+    if (KIND[S.dlgMode]) settings.routeMode = S.dlgMode;
+    settings.fieldStrength = CFG.field[$('setFieldStrength').value] ? $('setFieldStrength').value : 'strong';
     // Tempo nur überschreiben, wenn die Zahl im Feld geändert wurde (sonst gingen gelernte Nachkommastellen verloren)
     const num = (id, old) => { const v = parseFloat($(id).value); return isFinite(v) && Math.round(v) !== Math.round(old) ? Math.max(8, Math.min(80, v)) : old; };
     settings.trackPavedKmh = num('setTrackPaved', settings.trackPavedKmh);
@@ -1711,10 +1890,9 @@
     saveSettings();
     syncMute();
     syncKeyNotice();
+    syncModeSeg();
     installFlow();
-    const routingChanged = before.key !== settings.key || before.tolls !== settings.avoidTolls || before.mw !== settings.avoidMotorways || before.fer !== settings.avoidFerries || before.sim !== settings.simulate
-      || before.fw !== [settings.tracks, settings.fieldMode, Math.round(settings.trackPavedKmh), Math.round(settings.trackUnpavedKmh)].join();
-    if (routingChanged && S.mode === 'preview' && S.dest) planRoute();
+    if (before !== snap() && S.mode === 'preview' && S.dest) planRoute();
   }
 
   /* Schlüssel prüfen; funktioniert er, wird er sofort gespeichert (nur auf diesem Gerät). */
@@ -1780,7 +1958,18 @@
       if (S.mode === 'preview') closePreview();
       q.focus();
     });
-    document.addEventListener('pointerdown', (e) => { if (!$('top').contains(e.target)) closeResults(); });
+    document.addEventListener('pointerdown', (e) => {
+      if (!$('top').contains(e.target)) closeResults();
+      if (!$('layers').hidden && !$('layers').contains(e.target) && !$('btnLayers').contains(e.target)) toggleLayers(false);
+    });
+
+    // Routenart: in der Routenvorschau sofort, in den Einstellungen beim Schliessen
+    $('modeSeg').addEventListener('click', (e) => { const b = e.target.closest('button[data-mode]'); if (b) setRouteMode(b.dataset.mode); });
+    $('setModeSeg').addEventListener('click', (e) => { const b = e.target.closest('button[data-mode]'); if (b) { S.dlgMode = b.dataset.mode; syncSetMode(); } });
+    // Kartenansicht
+    $('btnLayers').addEventListener('click', () => toggleLayers());
+    $('styleSeg').addEventListener('click', (e) => { const b = e.target.closest('button[data-style]'); if (b) setMapStyle(b.dataset.style); });
+    $('btn3d').addEventListener('click', toggle3d);
 
     $('btnSettings').addEventListener('click', openSettings);
     $('dlg').addEventListener('close', readSettings);
@@ -1849,7 +2038,10 @@
       return;
     }
     setMode('idle');
-    syncKeyNotice();
+    syncModeSeg();
+    syncMapButtons();
+    installFlow();
+    checkSatCoverage();
     startGeo();
     if ('serviceWorker' in navigator && location.protocol === 'https:') {
       navigator.serviceWorker.register('sw.js').catch(() => { /* läuft auch ohne */ });
@@ -1857,7 +2049,7 @@
   }
 
   // Für automatische Tests und zur Fehlersuche in der Konsole.
-  window.__navi = { S, settings, C, recheck: () => recheck(true), stopNav, get map() { return map; } };
+  window.__navi = { S, settings, C, recheck: () => recheck(true), stopNav, styleOpts, get map() { return map; } };
 
   init();
 })();

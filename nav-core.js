@@ -562,6 +562,23 @@
   const trackLength = (route) => (route.tracks || []).reduce((sum, t) => sum + t.length, 0);
 
   /*
+   * Stück der Route rund um ein Manöver (off = Meter ab Start), für den Abbiegepfeil auf der Karte.
+   * Gibt { line: [[lon, lat], …], tip, bearing } zurück oder null, wenn zu wenig Strecke da ist.
+   */
+  function turnArrow(route, off, before, after) {
+    const a = Math.max(0, off - (before == null ? 40 : before));
+    const b = Math.min(route.length, off + (after == null ? 45 : after));
+    if (!(b - a > 15)) return null;
+    const pa = pointAt(route, a), pb = pointAt(route, b);
+    const raw = [pa.point];
+    for (let i = pa.idx + 1; i <= pb.idx; i++) raw.push(route.pts[i]);
+    raw.push(pb.point);
+    const pts = raw.filter((p, i) => i === 0 || haversine(p, raw[i - 1]) > 0.3);
+    if (pts.length < 2) return null;
+    return { line: pts, tip: pts[pts.length - 1], bearing: endBearing(pts) };
+  }
+
+  /*
    * Feldweg-Modus: Die ganze Strecke stammt aus den Kartendaten (BRouter), nicht nur die Feldwege.
    * Fahrzeit: auf Feldwegen mit den (gelernten) Tempi, auf Strassen die Zeit des Dienstes mal roadFactor
    * (er rechnet mit freier Fahrt am Tempolimit). Kein Live-Verkehr, keine Strassennamen.
@@ -834,7 +851,7 @@
     normalizeRoute, timeAt, remainingTime, remainingDist, expectedSpeed, nextInstruction,
     overlap, sharedPrefix, decide,
     limitAt, nextEvent, eventText, causeLabel, spokenMinutes, normalizeIncidents, incidentBbox,
-    trimStart, parseBrouter, buildHybrid, buildFieldRoute, trackTime, trackLength, learnTrackSpeeds, maneuverFromAngle, angleDiff, TRACK_EXTRA,
+    trimStart, parseBrouter, buildHybrid, buildFieldRoute, turnArrow, trackTime, trackLength, learnTrackSpeeds, maneuverFromAngle, angleDiff, TRACK_EXTRA,
     thresholds, pickAnnouncement, announcementText, spokenDistance, maneuverKind, isArrival,
     fmtDist, fmtDur, fmtClock, parseCoord,
   };

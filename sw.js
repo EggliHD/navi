@@ -1,8 +1,9 @@
 /* Navi – hält die App-Dateien vor, damit sie auch bei schlechtem Netz startet.
    Karten, Suche und Verkehrsdaten kommen immer frisch aus dem Netz. */
-const CACHE = 'navi-v2';
+const CACHE = 'navi-v3';
 const SHELL = [
-  './', 'index.html', 'style.css', 'fw-profile.js', 'nav-core.js', 'app.js',
+  './', 'index.html', 'style.css', 'fw-profile.js', 'map-style.js', 'nav-core.js', 'app.js',
+  'fonts/barlow-sc-600.woff2', 'fonts/barlow-sc-700.woff2',
   'vendor/maplibre-gl.js', 'vendor/maplibre-gl.css',
   'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png',
 ];
