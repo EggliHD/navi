@@ -81,27 +81,37 @@
 
 <!-- Routenvorschau -->
 <section id="sheet" class="sheet glass" hidden aria-label="Route">
-  <header class="sheet-head">
-    <div class="sheet-title">
-      <h2 id="dName">Ziel</h2>
-      <p id="dSub"></p>
-    </div>
-    <button id="btnFav" class="plain" aria-label="Als Favorit speichern" aria-pressed="false">
-      <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.6l2.6 5.3 5.8.8-4.2 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z"/></svg>
+  <button id="sheetGrip" class="grip" type="button" aria-label="Routenwahl einklappen" aria-expanded="true"><span></span></button>
+  <div id="peek" class="peek" hidden>
+    <button id="pkOpen" class="peek-text" type="button" aria-label="Routenwahl aufklappen">
+      <b id="pkTime"></b>
+      <span id="pkMeta"></span>
     </button>
-    <button id="btnClose" class="plain" aria-label="Schliessen">
-      <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
-    </button>
-  </header>
-  <div id="modeSeg" class="seg" role="radiogroup" aria-label="Routenart">
-    <button type="button" role="radio" data-mode="smart" aria-checked="true">Schleichweg</button>
-    <button type="button" role="radio" data-mode="field" aria-checked="false">Feldweg</button>
-    <button type="button" role="radio" data-mode="road" aria-checked="false">Strasse</button>
+    <button id="pkStart" class="primary" type="button" disabled>Start</button>
   </div>
-  <div id="routeList" class="route-list" role="radiogroup" aria-label="Routen"></div>
-  <p id="routeMsg" class="route-msg" hidden></p>
-  <p id="routeNote" class="route-note" hidden></p>
-  <button id="btnStart" class="primary" disabled>Start</button>
+  <div id="sheetBody">
+    <header class="sheet-head">
+      <div class="sheet-title">
+        <h2 id="dName">Ziel</h2>
+        <p id="dSub"></p>
+      </div>
+      <button id="btnFav" class="plain" aria-label="Als Favorit speichern" aria-pressed="false">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.6l2.6 5.3 5.8.8-4.2 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z"/></svg>
+      </button>
+      <button id="btnClose" class="plain" aria-label="Schliessen">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </header>
+    <div id="modeSeg" class="seg" role="radiogroup" aria-label="Routenart">
+      <button type="button" role="radio" data-mode="smart" aria-checked="true">Schleichweg</button>
+      <button type="button" role="radio" data-mode="field" aria-checked="false">Feldweg</button>
+      <button type="button" role="radio" data-mode="road" aria-checked="false">Strasse</button>
+    </div>
+    <div id="routeList" class="route-list" role="radiogroup" aria-label="Routen"></div>
+    <p id="routeMsg" class="route-msg" hidden></p>
+    <p id="routeNote" class="route-note" hidden></p>
+    <button id="btnStart" class="primary" disabled>Start</button>
+  </div>
 </section>
 
 <!-- Leiste während der Fahrt -->

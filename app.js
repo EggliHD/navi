@@ -74,7 +74,7 @@
     userPicked: false, fwJobs: 0, lastFw: 0, trackRun: null, freeRun: null,
     statusStale: false, limitNow: null, overSince: 0, overWarned: false, evAnn: new Set(),
     fieldPending: false, roadErr: null,
-    baseStyle: null, styleKey: '', satCh: false, satProbe: null, navPitch: 60, turn: null, turnKey: '', dlgMode: 'smart', mapErr: '',
+    sheetMini: false, stylePending: false, terrainWant: null, baseStyle: null, styleKey: '', satCh: false, satProbe: null, navPitch: 60, turn: null, turnKey: '', dlgMode: 'smart', mapErr: '',
   };
 
   let map, puck, puckEl, pin, puckOn = false;
@@ -88,6 +88,8 @@
   const fc = (features) => ({ type: 'FeatureCollection', features });
   const line = (pts, props) => ({ type: 'Feature', properties: props || {}, geometry: { type: 'LineString', coordinates: pts } });
   const darkQuery = matchMedia('(prefers-color-scheme: dark)');
+  // Querformat und breite Bildschirme: Leisten stehen links, die Karte ist rechts frei (gleiche Bedingung wie in style.css)
+  const sidePanel = matchMedia('(orientation: landscape) and (max-height: 520px), (min-width: 760px)');
   const navPitchTarget = (near) => (settings.map3d ? (near ? CFG.navPitch - 10 : CFG.navPitch) : 0);
 
   async function loadBaseStyle() {
@@ -117,14 +119,25 @@
     };
   }
 
-  /* Ansicht anwenden. MapLibre ändert nur, was sich unterscheidet; die Daten der eigenen Ebenen kommen danach neu. */
+  /* Ansicht anwenden. MapLibre ändert nur, was sich unterscheidet; die Daten der eigenen Ebenen kommen danach neu.
+     Das 3D-Gelände schaltet die App selbst ein und aus (vor bzw. nach dem Stil): Über den Stil-Vergleich von
+     MapLibre 5.24 scheitert das und die Karte würde jedes Mal ganz neu aufgebaut. */
   function applyStyle() {
     if (!map || !S.baseStyle) return;
     const o = styleOpts(), key = JSON.stringify(o);
     if (key === S.styleKey) return;
+    if (!S.layersReady) { S.stylePending = true; return; }      // der Stil lädt noch: gleich danach nachholen
     S.styleKey = key;
     S.layersReady = false;
-    map.setStyle(window.NaviStyle.build(S.baseStyle, o));
+    const style = window.NaviStyle.build(S.baseStyle, o);
+    const want = style.terrain || null;
+    S.terrainWant = want;
+    try {
+      if (!want && map.getTerrain()) map.setTerrain(null);                                 // erst das Gelände weg, dann die Quelle
+      else if (want && !map.getTerrain() && map.getSource(want.source)) map.setTerrain(want);
+    } catch { /* dann eben ohne Gelände */ }
+    if (!map.getTerrain()) delete style.terrain;                                           // Höhenmodell fehlt noch: Gelände folgt in onStyle
+    map.setStyle(style);
     onStyle();
   }
 
@@ -134,8 +147,13 @@
     if (!ok) return;                             // der Stil lädt noch ganz neu: «style.load» meldet sich
     ensureImages();
     S.layersReady = true;
+    try {
+      if (S.terrainWant && !map.getTerrain() && map.getSource(S.terrainWant.source)) map.setTerrain(S.terrainWant);
+      else if (!S.terrainWant && map.getTerrain()) map.setTerrain(null);
+    } catch { /* dann eben ohne Gelände */ }
     redraw();
     drawTurn();
+    if (S.stylePending) { S.stylePending = false; applyStyle(); }
   }
 
   /* Pfeilspitze für den Abbiegepfeil (zeigt nach oben, die Karte dreht sie in Fahrtrichtung) */
@@ -356,10 +374,15 @@
     if (!pts || pts.length < 2) return;
     map.setPadding({ top: 0, bottom: 0, left: 0, right: 0 });
     const topUi = S.mode === 'nav' ? $('banner').offsetHeight + 40 : 100;
-    map.fitBounds(boundsOf(pts), {
-      padding: { top: topUi + 20, bottom: dockHeight() + 40, left: 40, right: 76 },
-      bearing: 0, pitch: 0, duration: 600, maxZoom: 16,
-    });
+    const box = map.getContainer();
+    const right = Math.max(76, box.clientWidth - $('fabs').getBoundingClientRect().left + 14);    // links von den Kartenknöpfen bleiben
+    const panel = S.mode === 'nav' ? $('navbar') : $('sheet');
+    let padding = { top: topUi + 20, bottom: dockHeight() + 40, left: 40, right };
+    if (sidePanel.matches && !panel.hidden) padding = { top: 50, bottom: 50, left: panel.offsetWidth + 40, right };
+    // sehr kleine Kartenfläche: lieber knapper Rand als eine abgeschnittene Route
+    if (box.clientHeight - padding.top - padding.bottom < 120) { padding.top = Math.min(padding.top, 70); padding.bottom = Math.min(padding.bottom, Math.max(40, box.clientHeight - padding.top - 120)); }
+    if (box.clientWidth - padding.left - padding.right < 120) { padding.left = 30; padding.right = Math.min(right, 90); }
+    map.fitBounds(boundsOf(pts), { padding, bearing: 0, pitch: 0, duration: 600, maxZoom: 16 });
   }
 
   /* ---------- Positionsmarke und Mitführen ---------- */
@@ -728,7 +751,8 @@
     const seq = ++S.planSeq;
     const dest = S.dest;
     const mode = settings.routeMode;
-    $('btnStart').disabled = true;
+    setStartEnabled(false);
+    setSheetMini(false);
     $('routeList').replaceChildren();
     S.options = []; S.selected = 0; S.userPicked = false;
     S.fieldPending = false; S.roadErr = null;
@@ -783,7 +807,7 @@
     renderOptions();
     redraw();
     fitRoute(S.options[S.selected].pts);
-    $('btnStart').disabled = false;
+    setStartEnabled(true);
   }
 
   function showRouteError(e) {
@@ -854,8 +878,10 @@
     el.replaceChildren();
     el.hidden = !text;
     el.className = 'route-msg' + (isErr ? ' err' : '');
-    if (!text) return;
+    if (!text) { syncPeek(); return; }
     el.append(text);
+    syncPeek();
+    if (isErr) setSheetMini(false);        // Fehler und Nachfragen brauchen die ganze Routenwahl
     if (btnLabel) {
       const b = document.createElement('button');
       b.type = 'button'; b.className = 'ghost'; b.textContent = btnLabel;
@@ -886,7 +912,7 @@
         side.append(el('rt-tag slow', '+' + C.fmtDur(Math.max(60, slower))));
       }
       const meta = el('rt-meta');
-      meta.append(el('', C.fmtDist(r.length)), el('', 'Ankunft ' + C.fmtClock(new Date(Date.now() + r.time * 1000))));
+      meta.append(el('', C.fmtDist(r.length)), el('', 'an ' + C.fmtClock(new Date(Date.now() + r.time * 1000))));
       const info = el('rt-info');
       const fwLen = C.trackLength(r);
       if (fwLen >= 100) info.append(el('fw', C.fmtDist(fwLen) + ' Feldweg'));
@@ -906,6 +932,91 @@
       list.appendChild(b);
     });
     routeNote();
+    showSelectedCard();
+    syncPeek();
+  }
+
+  /* Die gewählte Karte in den sichtbaren Teil der Reihe holen (bei mehr als drei Routen wird seitlich gewischt) */
+  function showSelectedCard() {
+    const list = $('routeList'), card = list.children[S.selected];
+    if (!card) return;
+    const l = card.offsetLeft - list.offsetLeft, r = l + card.offsetWidth;
+    if (l - 14 < list.scrollLeft) list.scrollLeft = Math.max(0, l - 14);
+    else if (r + 14 > list.scrollLeft + list.clientWidth) list.scrollLeft = r + 14 - list.clientWidth;
+  }
+
+  /* ---------- Routenwahl einklappen ----------
+     Nach unten wischen (oder auf den Griff tippen) lässt nur eine Zeile mit Fahrzeit und Start stehen:
+     Die Karte zeigt dann alle Routen, eine andere wählt man durch Antippen der Linie. Nach oben wischen holt die Auswahl zurück. */
+  function setStartEnabled(on) {
+    $('btnStart').disabled = !on;
+    $('pkStart').disabled = !on;
+  }
+
+  function syncPeek() {
+    const r = S.options[S.selected];
+    const msg = $('routeMsg');
+    $('pkTime').textContent = r ? C.fmtDur(r.time) : (S.dest ? S.dest.name : '');
+    $('pkMeta').textContent = r
+      ? C.fmtDist(r.length) + ' · Ankunft ' + C.fmtClock(new Date(Date.now() + r.time * 1000)) + (C.trackLength(r) >= 100 ? ' · ' + C.fmtDist(C.trackLength(r)) + ' Feldweg' : '')
+      : (msg.hidden ? '' : msg.firstChild ? msg.firstChild.textContent : '');
+  }
+
+  function setSheetMini(mini) {
+    mini = !!mini && S.mode === 'preview' && !sidePanel.matches;
+    if (mini === S.sheetMini) return;
+    S.sheetMini = mini;
+    $('sheet').classList.toggle('mini', mini);
+    $('peek').hidden = !mini;
+    $('sheetBody').hidden = mini;
+    $('sheetGrip').setAttribute('aria-expanded', String(!mini));
+    $('sheetGrip').setAttribute('aria-label', mini ? 'Routenwahl aufklappen' : 'Routenwahl einklappen');
+    syncPeek();
+    if (!mini) showSelectedCard();
+    layout();
+    const r = S.options[S.selected];
+    if (r && S.mode === 'preview') fitRoute(r.pts);        // die freie Kartenfläche ist jetzt grösser oder kleiner
+  }
+
+  function bindSheetDrag() {
+    const sheet = $('sheet');
+    let d = null, swipedAt = 0;
+    sheet.addEventListener('pointerdown', (e) => {
+      if (sidePanel.matches || (e.pointerType === 'mouse' && e.button !== 0)) return;
+      d = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
+    });
+    sheet.addEventListener('pointermove', (e) => {
+      if (!d || e.pointerId !== d.id) return;
+      const dx = e.clientX - d.x, dy = e.clientY - d.y;
+      if (!d.moved) {
+        if (Math.abs(dy) < 10 || Math.abs(dy) < Math.abs(dx) * 1.2) return;     // noch kein Wisch nach oben oder unten
+        d.moved = true;
+        try { sheet.setPointerCapture(d.id); } catch { /* geht auch ohne */ }
+        sheet.classList.add('dragging');
+      }
+      // dem Finger folgen: aufgeklappt nach unten, eingeklappt ein kleines Stück nach oben
+      sheet.style.transform = 'translateY(' + (S.sheetMini ? Math.max(-18, Math.min(0, dy * 0.3)) : Math.max(0, dy)) + 'px)';
+    });
+    const end = (e) => {
+      if (!d || e.pointerId !== d.id) return;
+      const dy = e.clientY - d.y, moved = d.moved;
+      d = null;
+      sheet.classList.remove('dragging');
+      sheet.style.transform = '';
+      if (!moved) return;
+      swipedAt = performance.now();
+      if (e.type === 'pointercancel') return;
+      if (!S.sheetMini && dy > 44) setSheetMini(true);
+      else if (S.sheetMini && dy < -24) setSheetMini(false);
+    };
+    sheet.addEventListener('pointerup', end);
+    sheet.addEventListener('pointercancel', end);
+    // nach einem Wisch keinen Knopf auslösen
+    sheet.addEventListener('click', (e) => { if (performance.now() - swipedAt < 350) { e.stopPropagation(); e.preventDefault(); } }, true);
+    $('sheetGrip').addEventListener('click', () => setSheetMini(!S.sheetMini));
+    $('pkOpen').addEventListener('click', () => setSheetMini(false));
+    $('pkStart').addEventListener('click', startNav);
+    sidePanel.addEventListener('change', () => { setSheetMini(false); layout(); });
   }
 
   function selectOption(i) {
@@ -913,6 +1024,8 @@
     S.selected = i;
     [...$('routeList').children].forEach((el, k) => el.setAttribute('aria-checked', String(k === i)));
     routeNote();
+    showSelectedCard();
+    syncPeek();
     redraw();
   }
 
@@ -1730,6 +1843,12 @@
     document.documentElement.style.setProperty('--dock', h ? h + 'px' : badge ? 'max(64px, env(safe-area-inset-bottom, 0px))' : 'env(safe-area-inset-bottom, 0px)');
     const bn = $('banner');
     if (!bn.hidden) $('bnThen').style.top = bn.getBoundingClientRect().bottom - 2 + 'px';
+    // Ist zwischen Suche (oder Hinweis) und der unteren Leiste zu wenig Platz für die Knöpfe übereinander, stehen sie nebeneinander.
+    const fabs = $('fabs');
+    const n = [...fabs.children].filter((b) => !b.hidden).length;
+    const topEdge = (bn.hidden ? $('top') : bn).getBoundingClientRect().bottom;
+    const dock = sidePanel.matches ? 0 : h;
+    fabs.classList.toggle('squeezed', n * 62 + 22 > innerHeight - dock - topEdge);
   }
 
   function setMode(mode) {
@@ -1739,6 +1858,11 @@
     if (mode !== 'idle') collapseAttribution();      // Routenvorschau und Fahrt brauchen den Platz auf der Karte
     if (mode !== 'nav') { S.turn = null; S.turnKey = ''; $('banner').classList.remove('track', 'motorway'); }
     $('top').hidden = mode === 'nav';
+    if (mode !== 'preview' && S.sheetMini) {              // beim nächsten Ziel wieder aufgeklappt beginnen
+      S.sheetMini = false;
+      $('sheet').classList.remove('mini'); $('peek').hidden = true; $('sheetBody').hidden = false;
+      $('sheetGrip').setAttribute('aria-expanded', 'true');
+    }
     $('sheet').hidden = mode !== 'preview';
     $('navbar').hidden = mode !== 'nav';
     $('banner').hidden = mode !== 'nav';
@@ -2003,6 +2127,7 @@
       toast(had ? 'Favorit entfernt' : 'Als Favorit gespeichert');
     });
     $('btnStart').addEventListener('click', startNav);
+    bindSheetDrag();
 
     $('btnStop').addEventListener('click', () => stopNav());
     $('icClose').addEventListener('click', () => { $('incident').hidden = true; });
@@ -2050,7 +2175,7 @@
   }
 
   // Für automatische Tests und zur Fehlersuche in der Konsole.
-  window.__navi = { S, settings, C, recheck: () => recheck(true), stopNav, styleOpts, get map() { return map; } };
+  window.__navi = { S, settings, C, recheck: () => recheck(true), stopNav, styleOpts, showOptions, select: selectOption, get map() { return map; } };
 
   init();
 })();

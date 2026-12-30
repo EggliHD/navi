@@ -7,6 +7,8 @@
 :root {
   --paper: #ffffff;
   --glass: rgba(255, 255, 255, .84);
+  --glass-strong: rgba(255, 255, 255, .95);   /* grosse Flächen (Routenwahl): fast deckend, bleibt lesbar */
+  --seg-on: #ffffff;
   --well: rgba(15, 23, 32, .06);
   --ink: #0f1720;
   --muted: #5c6875;
@@ -35,6 +37,8 @@
   :root {
     --paper: #161d26;
     --glass: rgba(22, 29, 38, .82);
+    --glass-strong: rgba(22, 29, 38, .95);
+    --seg-on: #3d4a5b;
     --well: rgba(255, 255, 255, .07);
     --ink: #eef3f8;
     --muted: #9aa7b5;
@@ -89,7 +93,7 @@ a { color: var(--accent); }
 /* Umschalter mit zwei oder drei Möglichkeiten */
 .seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 2px; padding: 3px; border-radius: 15px; background: var(--well); }
 .seg button { min-height: 42px; padding: 0 6px; border: 0; border-radius: 12px; background: none; font-size: 15.5px; font-weight: 600; color: var(--muted); }
-.seg button[aria-checked="true"] { background: var(--paper); color: var(--ink); box-shadow: 0 1px 4px rgba(15, 23, 32, .18); }
+.seg button[aria-checked="true"] { background: var(--seg-on); color: var(--ink); box-shadow: 0 1px 4px rgba(15, 23, 32, .18); }
 .toggle { flex: 1; min-height: 44px; padding: 0 12px; border-radius: 14px; border: 1.5px solid var(--line); background: none; font-size: 15.5px; font-weight: 600; color: var(--muted); }
 .toggle[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: var(--paper); }
 
@@ -173,6 +177,7 @@ a { color: var(--accent); }
   display: flex; flex-direction: column; gap: 10px;
   transition: bottom .2s ease;
 }
+#fabs.squeezed { flex-direction: row-reverse; }
 .fab { width: 52px; height: 52px; border: 0; border-radius: 50%; display: grid; place-items: center; color: var(--ink); }
 .fab:active { transform: scale(.95); }
 .fab[aria-pressed="true"], .fab[aria-expanded="true"] { color: var(--accent); }
@@ -240,22 +245,43 @@ a { color: var(--accent); }
   max-width: 580px; margin: 0 auto;
   border-radius: 26px 26px 0 0;
 }
-.sheet { padding: 10px 14px calc(var(--sab) + 14px); }
-.sheet-head { display: flex; align-items: flex-start; gap: 2px; padding: 4px 0 10px 6px; }
-.sheet-title { flex: 1; min-width: 0; padding-top: 4px; }
+.sheet { padding: 2px 14px calc(var(--sab) + 14px); touch-action: none; transition: transform .18s ease; }  /* Wischen wertet app.js aus */
+.sheet.glass { background: var(--glass-strong); }
+.sheet.dragging { transition: none; }
+/* Griff: nach unten wischen (oder antippen) klappt die Routenwahl ein, damit die Karte mit allen Routen frei ist */
+.grip { display: block; width: 100%; height: 22px; margin: 0; padding: 0; border: 0; background: none; }
+.grip span { display: block; width: 40px; height: 5px; margin: 0 auto; border-radius: 3px; background: var(--muted); opacity: .5; }
+.peek { display: flex; align-items: center; gap: 12px; padding: 0 0 0 6px; }
+.peek-text { flex: 1; min-width: 0; padding: 2px 0; border: 0; background: none; color: inherit; text-align: left; }
+.peek-text b { display: block; font: 700 27px/1.1 var(--sign-font); font-variant-numeric: tabular-nums; }
+.peek-text span { display: block; color: var(--muted); font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.peek .primary { width: auto; min-width: 128px; min-height: 52px; }
+.sheet-head { display: flex; align-items: flex-start; gap: 2px; padding: 0 0 8px 6px; }
+.sheet-title { flex: 1; min-width: 0; padding-top: 2px; }
 .sheet-title h2 { font-size: 21px; line-height: 1.2; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sheet-title p { color: var(--muted); font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sheet .seg { margin-bottom: 10px; }
 
-.route-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
+/* Routen nebeneinander: so bleibt die Routenwahl niedrig und die Karte frei. Mehr als drei: seitlich wischen. */
+.route-list {
+  display: flex; gap: 8px; margin: 0 -14px 12px; padding: 0 14px;
+  overflow-x: auto; scroll-snap-type: x proximity; scroll-padding: 0 14px;
+  scrollbar-width: none; touch-action: pan-x; overscroll-behavior-x: contain;
+}
+.route-list::-webkit-scrollbar { display: none; }
+.route-list:empty { display: none; }
 .route {
-  display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 3px 12px;
-  width: 100%; min-height: 68px; padding: 11px 14px 12px; text-align: left;
+  flex: 1 0 auto; min-width: 140px; scroll-snap-align: start;   /* so breit wie der Inhalt: nichts bricht um, nichts wird abgeschnitten */
+  display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; justify-items: start; gap: 5px;
+  padding: 11px 12px 12px; text-align: left;
   background: var(--well); border: 2px solid transparent; border-radius: 18px;
 }
+/* eine einzige Route: breite Karte, Kennzeichnung rechts */
+.route:only-child { grid-template-columns: minmax(0, 1fr) auto; }
+.route:only-child .rt-side { grid-column: 2; grid-row: 1; justify-self: end; }
 .route[aria-checked="true"] { border-color: var(--accent); background: var(--tint); }
-.route .rt-time { font: 700 28px/1 var(--sign-font); font-variant-numeric: tabular-nums; }
-.route .rt-side { justify-self: end; display: flex; align-items: center; gap: 8px; }
+.route .rt-time { font: 700 27px/1 var(--sign-font); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.route .rt-side { display: flex; align-items: center; gap: 6px; min-height: 25px; }
 .route .rt-tag { font: 600 15px/1 var(--sign-font); padding: 5px 10px; border-radius: 999px; white-space: nowrap; }
 .route .rt-tag.fast { background: var(--ok); color: #fff; }
 .route .rt-tag.smart { background: var(--ink); color: var(--paper); }
@@ -263,8 +289,9 @@ a { color: var(--accent); }
 .route .rt-tag.road { background: var(--sign); color: #fff; }
 .route .rt-tag.slow, .route .rt-plus { padding: 0; color: var(--muted); font: 600 15px/1 var(--sign-font); white-space: nowrap; }
 @media (prefers-color-scheme: dark) { .route .rt-tag.fast { color: #06231a; } }
-.route .rt-meta { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 2px 14px; color: var(--muted); font-size: 15px; }
-.route .rt-info { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 2px 14px; font-size: 14.5px; font-weight: 600; }
+.route .rt-meta { grid-column: 1 / -1; display: flex; gap: 0 8px; color: var(--muted); font-size: 13.5px; white-space: nowrap; }
+.route .rt-info { grid-column: 1 / -1; display: grid; justify-items: start; gap: 1px; font-size: 13.5px; font-weight: 600; }
+.route:only-child .rt-info { display: flex; flex-wrap: wrap; gap: 0 12px; }
 .route .rt-info:empty { display: none; }
 .route .rt-info .jam { color: var(--bad); }
 .route .rt-info .free { color: var(--ok); }
@@ -324,6 +351,8 @@ dialog {
   background: var(--paper); color: var(--ink); box-shadow: var(--shadow);
 }
 dialog::backdrop { background: rgba(8, 12, 18, .45); }
+/* Hochformat mit Statusanzeige rechts oben (iPhone Duo, äusserer Bildschirm): Einstellungen enden darunter */
+@media (orientation: portrait) { dialog { max-height: min(92dvh, calc(100dvh - 12px - min(170px, calc(var(--sar) * 100)))); } }
 @media (min-width: 620px) and (min-height: 620px) { dialog { margin: auto; border-radius: 26px; } }
 .dlg-body { padding: 10px 14px calc(var(--sab) + 16px); }
 .dlg-head { display: flex; align-items: center; justify-content: space-between; padding: 4px 0 2px 8px; }
@@ -392,13 +421,31 @@ details.group[open] > summary { margin-bottom: 4px; }
   .maplibregl-ctrl-attrib-button { filter: invert(1); }
 }
 
-/* Querformat (Handy quer in der Halterung): Hinweis links, Karte bleibt frei. */
-@media (orientation: landscape) and (max-height: 520px) {
+/* Niedrige Bildschirme im Hochformat (z. B. iPhone Duo aussen, 678 Punkte hoch):
+   Routenwahl knapper, damit darüber genug Karte bleibt. */
+@media (max-height: 720px) and (orientation: portrait) {
+  .grip { height: 18px; }
+  .sheet { padding-bottom: calc(max(var(--sab), 10px) + 6px); }
+  .sheet-head { padding-bottom: 4px; }
+  .sheet .seg { margin-bottom: 8px; }
+  .sheet .seg button { min-height: 38px; }
+  .route-list { margin-bottom: 10px; }
+  .route { gap: 3px; padding: 9px 12px 10px; }
+  .route .rt-side { min-height: 22px; }
+  .sheet .primary { min-height: 52px; }
+}
+
+/* Querformat (Handy quer in der Halterung) und breite Bildschirme (aufgeklapptes Handy, Tablet):
+   Suche, Hinweis und Routenwahl links, die Karte bleibt rechts frei. */
+@media (orientation: landscape) and (max-height: 520px), (min-width: 760px) {
   .sign, #top { max-width: 380px; margin: 0; }
   .bn-then { max-width: 350px; }
-  .bn-dist { font-size: 32px; }
   .sheet, .navbar { max-width: 420px; margin: 0; border-radius: 0 26px 0 0; }
-  .route-list { flex-direction: row; overflow-x: auto; }
-  .route { min-width: 190px; }
+  .sheet { padding-top: 12px; }
+  .grip { display: none; }
+  #fabs, .layers { bottom: calc(var(--sab) + 16px); }
+}
+@media (orientation: landscape) and (max-height: 520px) {
+  .bn-dist { font-size: 32px; }
   dialog { max-height: 96dvh; }
 }
