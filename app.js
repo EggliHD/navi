@@ -164,6 +164,7 @@
       fadeDuration: 0,
     });
     map.addControl(new maplibregl.AttributionControl({ compact: true }), 'bottom-left');
+    setTimeout(collapseAttribution, 10000);          // Quellenangabe zuerst offen zeigen, dann auf das «i» einklappen
     map.touchZoomRotate.disableRotation();
     map.on('error', (e) => { S.mapErr = e && e.error ? String(e.error.message || e.error) : 'Kartenfehler'; });
 
@@ -1735,7 +1736,7 @@
     S.mode = mode;
     document.documentElement.classList.toggle('driving', mode === 'nav');
     toggleLayers(false);
-    if (mode === 'nav') collapseAttribution();
+    if (mode !== 'idle') collapseAttribution();      // Routenvorschau und Fahrt brauchen den Platz auf der Karte
     if (mode !== 'nav') { S.turn = null; S.turnKey = ''; $('banner').classList.remove('track', 'motorway'); }
     $('top').hidden = mode === 'nav';
     $('sheet').hidden = mode !== 'preview';
